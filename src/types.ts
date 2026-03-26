@@ -2,6 +2,7 @@ import type { ResearchTree } from "./tree";
 
 export type NodeStatus = "pending" | "running" | "completed" | "failed" | "pruned";
 export type NodeSource = "ai" | "human" | "crossover" | "reflection";
+export type HypothesisType = "deepen" | "diverge";
 
 export interface ITreeNode {
   id: string;
@@ -18,6 +19,8 @@ export interface ITreeNode {
   completedAt: string | null;
   children: string[];
   metadata: Record<string, unknown>;
+  hypothesis: string | null;
+  hypothesisType: HypothesisType | null;
 }
 
 export interface ITreeState {
@@ -88,6 +91,19 @@ export interface IResolveScoreCtx {
   tree: ResearchTree;
 }
 
+export interface IGenerateHypothesisCtx {
+  parent: ITreeNode;
+  tree: ResearchTree;
+  config: IConfig;
+  projectDir: string;
+}
+
+export interface IHypothesis {
+  text: string;
+  type: HypothesisType;
+  reasoning: string;
+}
+
 export interface IPluginStore {
   get<T>(key: string): Promise<T | undefined>;
   set(key: string, value: unknown): Promise<void>;
@@ -124,6 +140,7 @@ export interface IPluginContext {
   wrap(phase: "buildPrompt", fn: Middleware<IBuildPromptCtx, IPromptResult>): void;
   wrap(phase: "runEval", fn: Middleware<IRunEvalCtx, IEvalResult>): void;
   wrap(phase: "resolveScore", fn: Middleware<IResolveScoreCtx, number>): void;
+  wrap(phase: "generateHypothesis", fn: Middleware<IGenerateHypothesisCtx, IHypothesis>): void;
 
   on(event: string, handler: (ctx: any) => Promise<void> | void): void;
 

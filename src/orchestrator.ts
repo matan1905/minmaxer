@@ -1,5 +1,5 @@
 import { resolve } from "path";
-import type { IConfig, ITreeNode, ISelectCandidatesCtx } from "./types";
+import type { IConfig, ITreeNode, ISelectCandidatesCtx, IGenerateHypothesisCtx, IHypothesis } from "./types";
 import { ResearchTree } from "./tree";
 import { runExperiment } from "./worker";
 import { parseIdeas, markIdeaExplored } from "./ideas";
@@ -81,20 +81,25 @@ export class Orchestrator {
     const freeSlots = this.config.concurrency - this.activeWorkers;
     if (freeSlots <= 0) return;
 
+    // Step 1: Human ideas get priority — these are pre-formed hypotheses
     const humanIdeas = await this.consumeHumanIdeas(freeSlots);
     const remainingSlots = freeSlots - humanIdeas.length;
 
     const aiNodes: ITreeNode[] = [];
     if (remainingSlots > 0 && this.running) {
+      // Step 2: Crossover — hypothesis is the crossover description
       const crossover = this.maybeCrossover();
       if (crossover) aiNodes.push(crossover);
 
+      // Step 3: UCB1 selection of parent nodes
       const candidates = await this.plugins.runPhase<ISelectCandidatesCtx, ITreeNode[]>("selectCandidates", {
         tree: this.tree,
         count: remainingSlots - aiNodes.length,
         config: this.config,
       });
 
+      // Step 4: SEQUENTIAL hypothesis generation for each candidate
+      // This is serialized so each hypothesis generator sees the previous one as in-flight
       for (const parent of candidates) {
         if (!this.running) break;
 
@@ -105,13 +110,27 @@ export class Orchestrator {
           continue;
         }
 
-        const child = this.tree.createChild(parent.id, "AI-generated experiment", "ai");
+        // Generate a hypothesis via LLM (serialized — sees previous siblings + in-flight)
+        const hypothesis = await this.plugins.runPhase<IGenerateHypothesisCtx, IHypothesis>("generateHypothesis", {
+          parent,
+          tree: this.tree,
+          config: this.config,
+          projectDir: this.projectDir,
+        });
+
+        const child = this.tree.createChild(parent.id, hypothesis.text, "ai", {
+          text: hypothesis.text,
+          type: hypothesis.type,
+        });
         await this.tree.save();
         await this.plugins.runHook("onNodeCreated", { node: child, tree: this.tree });
         aiNodes.push(child);
+
+        console.log(`Generated hypothesis [${child.id}] (${hypothesis.type}): "${hypothesis.text}"`);
       }
     }
 
+    // Step 5: PARALLEL execution of all nodes
     const allNodes = [...humanIdeas, ...aiNodes];
     allNodes.forEach((node) => this.executeNode(node));
   }
@@ -156,7 +175,8 @@ export class Orchestrator {
 
   private executeNode(node: ITreeNode) {
     this.activeWorkers++;
-    const promise = runExperiment(node, this.tree, this.projectDir, this.config, this.plugins, this.abortController.signal)
+    const promise: Promise<void> = runExperiment(node, this.tree, this.projectDir, this.config, this.plugins, this.abortController.signal)
+      .then(() => {})
       .catch(() => {})
       .finally(() => { this.inFlightPromises.delete(promise); this.activeWorkers--; });
     this.inFlightPromises.add(promise);

@@ -2,7 +2,7 @@ import { describe, test, expect, beforeEach, afterEach, mock } from "bun:test";
 import { ResearchTree } from "../src/tree";
 import { PluginManager } from "../src/plugins";
 import { DEFAULT_CONFIG } from "../src/types";
-import type { IConfig, IPromptResult, IRunEvalCtx, IEvalResult } from "../src/types";
+import type { IConfig, IPromptResult, IRunEvalCtx, IEvalResult, IGenerateHypothesisCtx, IHypothesis } from "../src/types";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "fs";
 import { resolve } from "path";
 import { spawn } from "child_process";
@@ -43,6 +43,12 @@ function createMockPlugins(config: IConfig, tree: ResearchTree) {
     systemPrompt: "test", taskPrompt: "test",
   }));
   pm.registerDefault("resolveScore", async (ctx) => ctx.result.score);
+
+  pm.registerDefault("generateHypothesis", async (ctx: IGenerateHypothesisCtx): Promise<IHypothesis> => ({
+    text: `Mock hypothesis for ${ctx.parent.id}`,
+    type: "deepen",
+    reasoning: "test",
+  }));
 
   return pm;
 }

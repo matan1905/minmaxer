@@ -54,7 +54,15 @@ export async function runExperiment(
       });
 
       const commitDesc = await captureCommitSummary(workDir);
-      if (commitDesc) tree.updateDescription(node.id, commitDesc);
+      if (commitDesc) {
+        // If the node has a hypothesis, keep it and store the commit message as implementation detail
+        // If no hypothesis (human idea or fallback), use commit message as description
+        if (node.hypothesis) {
+          tree.updateDescription(node.id, `${node.hypothesis} → ${commitDesc}`);
+        } else {
+          tree.updateDescription(node.id, commitDesc);
+        }
+      }
     }
 
     checkAborted(signal);

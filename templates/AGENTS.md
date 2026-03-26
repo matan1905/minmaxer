@@ -16,9 +16,9 @@ Modify `strategy.ts` to maximize the score returned by `eval.ts`. The eval funct
 
 ## Approach
 
-1. Read the current `strategy.ts` to understand the baseline
-2. Read `eval.ts` to understand how your strategy is scored
-3. Browse `resources/` if available for reference data
-4. Think carefully about what changes would improve the score
-5. Make your modification to `strategy.ts`
-6. Be bold but thoughtful — radical changes are welcome if well-reasoned
+1. Read your assigned hypothesis carefully — you will be given a specific idea to implement
+2. Read the current `strategy.ts` to understand the baseline
+3. Read `eval.ts` to understand how your strategy is scored
+4. Browse `resources/` if available for reference data
+5. Implement the assigned hypothesis as a modification to `strategy.ts`
+6. Be thorough and precise — focus on executing the hypothesis well, not on proposing alternatives

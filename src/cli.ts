@@ -17,6 +17,7 @@ import {
   defaultRunEval,
   defaultResolveScore,
 } from "./defaults";
+import { defaultGenerateHypothesis } from "./hypothesis";
 
 const TEMPLATES_DIR = resolve(dirname(import.meta.dir), "templates");
 
@@ -128,6 +129,7 @@ async function handleRun(args: string[]) {
   const plugins = new PluginManager(projectDir, config);
   plugins.setTree(tree);
   plugins.registerDefault("selectCandidates", defaultSelectCandidates);
+  plugins.registerDefault("generateHypothesis", defaultGenerateHypothesis);
   plugins.registerDefault("buildPrompt", defaultBuildPrompt);
   plugins.registerDefault("runEval", defaultRunEval);
   plugins.registerDefault("resolveScore", defaultResolveScore);

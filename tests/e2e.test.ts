@@ -3,7 +3,7 @@ import { Orchestrator } from "../src/orchestrator";
 import { ResearchTree } from "../src/tree";
 import { PluginManager } from "../src/plugins";
 import { DEFAULT_CONFIG } from "../src/types";
-import type { IConfig, IRunEvalCtx, IEvalResult, IBuildPromptCtx, IPromptResult } from "../src/types";
+import type { IConfig, IRunEvalCtx, IEvalResult, IBuildPromptCtx, IPromptResult, IGenerateHypothesisCtx, IHypothesis } from "../src/types";
 import { existsSync, mkdirSync, rmSync, writeFileSync, copyFileSync } from "fs";
 import { readFile } from "fs/promises";
 import { resolve } from "path";
@@ -82,6 +82,12 @@ function createMockPlugins(config: IConfig, tree: ResearchTree) {
   });
 
   pm.registerDefault("resolveScore", async (ctx) => ctx.result.score);
+
+  pm.registerDefault("generateHypothesis", async (ctx: IGenerateHypothesisCtx): Promise<IHypothesis> => ({
+    text: `Mock hypothesis for ${ctx.parent.id}`,
+    type: "deepen",
+    reasoning: "test",
+  }));
 
   return pm;
 }

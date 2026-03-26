@@ -1,7 +1,7 @@
 import { readFile, writeFile } from "fs/promises";
 import { existsSync } from "fs";
 import { randomUUID } from "crypto";
-import type { ITreeNode, ITreeState, NodeSource } from "./types";
+import type { ITreeNode, ITreeState, NodeSource, HypothesisType } from "./types";
 
 const TREE_FILE = "tree.json";
 
@@ -90,13 +90,20 @@ export class ResearchTree {
       completedAt: null,
       children: [],
       metadata: {},
+      hypothesis: null,
+      hypothesisType: null,
     };
     this.state.nodes[id] = node;
     this.state.rootId = id;
     return node;
   }
 
-  createChild(parentId: string, description: string, source: NodeSource): ITreeNode {
+  createChild(
+    parentId: string,
+    description: string,
+    source: NodeSource,
+    hypothesis?: { text: string; type: HypothesisType }
+  ): ITreeNode {
     const parent = this.state.nodes[parentId];
     if (!parent) throw new Error(`Parent node ${parentId} not found`);
 
@@ -116,6 +123,8 @@ export class ResearchTree {
       completedAt: null,
       children: [],
       metadata: {},
+      hypothesis: hypothesis?.text ?? null,
+      hypothesisType: hypothesis?.type ?? null,
     };
     this.state.nodes[id] = node;
     parent.children.push(id);
@@ -144,6 +153,8 @@ export class ResearchTree {
       completedAt: null,
       children: [],
       metadata: { crossoverParents: [parentIdA, parentIdB] },
+      hypothesis: description,
+      hypothesisType: "diverge",
     };
     this.state.nodes[id] = node;
     parentA.children.push(id);
@@ -276,6 +287,40 @@ export class ResearchTree {
       result += `\n\nCurrent global best: ${best.score?.toFixed(6)} on branch [${best.id}] via "${best.description}"`;
     }
     return result;
+  }
+
+  formatSiblingContext(parentId: string): string {
+    const siblings = this.getChildren(parentId);
+    if (siblings.length === 0) return "No previous experiments from this parent.";
+
+    return siblings
+      .map((s) => {
+        const status =
+          s.status === "running"
+            ? "IN-FLIGHT"
+            : s.status === "completed"
+              ? `score=${s.score?.toFixed(6)}`
+              : s.status;
+        const hType = s.hypothesisType ? ` [${s.hypothesisType}]` : "";
+        return `- [${s.id}] ${status}: "${s.description}"${hType}`;
+      })
+      .join("\n");
+  }
+
+  getRunningNodes(): ITreeNode[] {
+    return this.getAllNodes().filter((n) => n.status === "running" || n.status === "pending");
+  }
+
+  formatGlobalInFlightContext(): string {
+    const inFlight = this.getRunningNodes();
+    if (inFlight.length === 0) return "No experiments currently in flight.";
+
+    return inFlight
+      .map((n) => {
+        const hyp = n.hypothesis ? `hypothesis: "${n.hypothesis}"` : `"${n.description}"`;
+        return `- [${n.id}] on branch [${n.parentId ?? "root"}]: ${hyp}`;
+      })
+      .join("\n");
   }
 
   formatAsciiTree(): string {
