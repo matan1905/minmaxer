@@ -1,0 +1,20 @@
+node_modules/
+bun.lock
+
+# Test artifacts
+tests/projects/
+tests/fixtures/tmp/
+*.test.log
+
+# Runtime artifacts
+worktrees/
+tree.json
+reflection.md
+.minmaxer/
+strategies/
+checkpoints/
+*.log
+
+# OS files
+.DS_Store
+Thumbs.db

@@ -1,0 +1,455 @@
+#!/usr/bin/env bun
+
+import { resolve, dirname } from "path";
+import { existsSync, mkdirSync, cpSync, writeFileSync, readdirSync } from "fs";
+import { rm, unlink } from "fs/promises";
+import { loadFile, writeFile as writeConfigFile } from "magicast";
+import { ResearchTree } from "./tree";
+import { Orchestrator } from "./orchestrator";
+import { PluginManager, normalizePluginSpec } from "./plugins";
+import { appendIdea } from "./ideas";
+import { gitExec } from "./worker";
+import { resolveModel } from "./pi";
+import { DEFAULT_CONFIG, type IConfig } from "./types";
+import {
+  defaultSelectCandidates,
+  defaultBuildPrompt,
+  defaultRunEval,
+  defaultResolveScore,
+} from "./defaults";
+
+const TEMPLATES_DIR = resolve(dirname(import.meta.dir), "templates");
+
+async function main() {
+  const args = process.argv.slice(2);
+  const command = args[0];
+
+  if (!command || command === "--help" || command === "-h") {
+    printUsage();
+    return;
+  }
+
+  switch (command) {
+    case "init": return handleInit(args.slice(1));
+    case "run": return handleRun(args.slice(1));
+    case "resume": return handleRun(args.slice(1));
+    case "status": return handleStatus(args.slice(1));
+    case "tree": return handleTree(args.slice(1));
+    case "best": return handleBest(args.slice(1));
+    case "add-idea": return handleAddIdea(args.slice(1));
+    case "add-plugin": return handleAddPlugin(args.slice(1));
+    case "remove-plugin": return handleRemovePlugin(args.slice(1));
+    case "reset": return handleReset(args.slice(1));
+    default:
+      console.error(`Unknown command: ${command}`);
+      printUsage();
+      process.exit(1);
+  }
+}
+
+function printUsage() {
+  console.log(`
+minmaxer - Autonomous parallel research framework
+
+Usage: minmaxer <command> [options]
+
+Commands:
+  init <name>              Create a new research project
+  run [options]            Start the autonomous research loop
+  resume [options]         Resume a previous run (alias for run)
+  status                   Show current tree status
+  tree                     Print the research tree as ASCII
+  best                     Show the best-scoring node and its ancestry
+  add-idea "<description>" Add a human idea to the queue
+  add-plugin <name>        Add a plugin to the project
+  remove-plugin <name>     Remove a plugin from the project
+  reset                    Remove all worktrees, tree state, and plugin data
+
+Run options:
+  --concurrency <n>        Number of parallel workers (default: 3)
+  --max-depth <n>          Maximum tree depth (default: 15)
+  --dir <path>             Project directory (default: cwd)
+  --verbose                Show live AI agent chat output (colored by agent)
+`);
+}
+
+async function handleInit(args: string[]) {
+  const name = args[0];
+  if (!name) {
+    console.error("Usage: minmaxer init <project-name>");
+    process.exit(1);
+  }
+
+  const projectDir = resolve(process.cwd(), name);
+  if (existsSync(projectDir)) {
+    console.error(`Directory already exists: ${projectDir}`);
+    process.exit(1);
+  }
+
+  mkdirSync(projectDir, { recursive: true });
+  mkdirSync(resolve(projectDir, "resources"), { recursive: true });
+
+  cpSync(TEMPLATES_DIR, projectDir, { recursive: true });
+  writeFileSync(
+    resolve(projectDir, ".gitignore"),
+    "node_modules/\nworktrees/\ntree.json\nreflection.md\n.minmaxer/\nstrategies/\n*.log\n"
+  );
+
+  const proc = Bun.spawn(["git", "init"], { cwd: projectDir, stdout: "pipe", stderr: "pipe" });
+  await proc.exited;
+
+  const addProc = Bun.spawn(["git", "add", "-A"], { cwd: projectDir, stdout: "pipe", stderr: "pipe" });
+  await addProc.exited;
+
+  const commitProc = Bun.spawn(
+    ["git", "commit", "-m", "initial minmaxer project"],
+    { cwd: projectDir, stdout: "pipe", stderr: "pipe" }
+  );
+  await commitProc.exited;
+
+  console.log(`
+✅ Created minmaxer project: ${name}
+
+Next steps:
+  1. cd ${name}
+  2. Edit eval.ts to define your scoring function
+  3. Edit strategy.ts with a baseline implementation
+  4. Add reference data to resources/ (optional)
+  5. Add starting ideas to ideas.md (optional)
+  6. Run: minmaxer run
+`);
+}
+
+async function handleRun(args: string[]) {
+  const projectDir = resolveProjectDir(args);
+  const config = await loadConfig(projectDir, args);
+  const tree = await ResearchTree.load(projectDir);
+
+  const plugins = new PluginManager(projectDir, config);
+  plugins.setTree(tree);
+  plugins.registerDefault("selectCandidates", defaultSelectCandidates);
+  plugins.registerDefault("buildPrompt", defaultBuildPrompt);
+  plugins.registerDefault("runEval", defaultRunEval);
+  plugins.registerDefault("resolveScore", defaultResolveScore);
+
+  if (config.plugins?.length) {
+    await plugins.loadPlugins(config.plugins);
+  }
+
+  if (!config.piProvider || !config.piModel) {
+    console.error("\n❌ No AI model configured. Set piProvider and piModel in minmaxer.config.ts");
+    process.exit(1);
+  }
+
+  try {
+    resolveModel(config);
+  } catch (err) {
+    console.error(`\n❌ Model configuration error: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`   piProvider: ${config.piProvider}`);
+    console.error(`   piModel: ${config.piModel}`);
+    process.exit(1);
+  }
+
+  console.log(`Project: ${projectDir}`);
+  console.log(`Config: concurrency=${config.concurrency}, maxDepth=${config.maxDepth}${config.verbose ? ", verbose=true" : ""}`);
+  if (config.plugins?.length) {
+    const pluginNames = config.plugins.map((p) => normalizePluginSpec(p).name);
+    console.log(`Plugins: ${pluginNames.join(", ")}`);
+  }
+
+  const orchestrator = new Orchestrator(projectDir, tree, config, plugins);
+  let isShuttingDown = false;
+
+  const shutdown = () => {
+    if (isShuttingDown) {
+      console.log("\nForce quitting...");
+      process.exit(1);
+    }
+    isShuttingDown = true;
+    console.log("\n\nStopping gracefully... (press Ctrl+C again to force quit)");
+    orchestrator.stop();
+  };
+
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+
+  try {
+    await orchestrator.run();
+  } finally {
+    process.removeListener("SIGINT", shutdown);
+    process.removeListener("SIGTERM", shutdown);
+  }
+  process.exit(0);
+}
+
+async function handleAddPlugin(args: string[]) {
+  const name = args[0];
+  if (!name) {
+    console.error("Usage: minmaxer add-plugin <name>");
+    process.exit(1);
+  }
+
+  const projectDir = resolveProjectDir(args.slice(1));
+  const config = await loadConfig(projectDir, []);
+
+  const isBuiltin = isBuiltinPlugin(name);
+  const isLocalPath = name.startsWith("./") || name.startsWith("/");
+
+  if (!isBuiltin && !isLocalPath) {
+    const npmName = `minmaxer-plugin-${name}`;
+    console.log(`Installing ${npmName}...`);
+    const proc = Bun.spawn(["bun", "add", npmName], { cwd: projectDir, stdout: "pipe", stderr: "pipe" });
+    const exitCode = await proc.exited;
+    if (exitCode !== 0) {
+      const stderr = await new Response(proc.stderr).text();
+      console.error(`Failed to install ${npmName}: ${stderr.trim()}`);
+      process.exit(1);
+    }
+  }
+
+  const plugins = new PluginManager(projectDir, config);
+  const plugin = await plugins.loadSinglePlugin(name);
+
+  let pluginDefaults: Record<string, unknown> = {};
+  if (plugin.installHandler) {
+    const result = await plugin.installHandler({ projectDir, config });
+    if (result?.config) pluginDefaults = result.config;
+  }
+
+  await updateConfigFile(projectDir, name, pluginDefaults);
+  console.log(`✅ Plugin "${name}" added successfully.`);
+}
+
+async function handleRemovePlugin(args: string[]) {
+  const name = args[0];
+  if (!name) {
+    console.error("Usage: minmaxer remove-plugin <name>");
+    process.exit(1);
+  }
+
+  const projectDir = resolveProjectDir(args.slice(1));
+  const config = await loadConfig(projectDir, []);
+
+  const hasPlugin = config.plugins?.some((p) => normalizePluginSpec(p).name === name);
+  if (!hasPlugin) {
+    console.error(`Plugin "${name}" is not in the config.`);
+    process.exit(1);
+  }
+
+  try {
+    const plugins = new PluginManager(projectDir, config);
+    const plugin = await plugins.loadSinglePlugin(name);
+    if (plugin.removeHandler) {
+      await plugin.removeHandler({ projectDir, config });
+    }
+  } catch (err) {
+    console.warn(`Warning: could not run remove handler for "${name}": ${err instanceof Error ? err.message : err}`);
+  }
+
+  const isBuiltin = isBuiltinPlugin(name);
+  const isLocalPath = name.startsWith("./") || name.startsWith("/");
+
+  if (!isBuiltin && !isLocalPath) {
+    const npmName = `minmaxer-plugin-${name}`;
+    console.log(`Removing ${npmName}...`);
+    const proc = Bun.spawn(["bun", "remove", npmName], { cwd: projectDir, stdout: "pipe", stderr: "pipe" });
+    await proc.exited;
+  }
+
+  await removeFromConfigFile(projectDir, name);
+  console.log(`✅ Plugin "${name}" removed.`);
+}
+
+async function handleStatus(_args: string[]) {
+  const projectDir = resolveProjectDir(_args);
+  const tree = await ResearchTree.load(projectDir);
+
+  const nodes = tree.getAllNodes();
+  const completed = nodes.filter((n) => n.status === "completed");
+  const failed = nodes.filter((n) => n.status === "failed");
+  const running = nodes.filter((n) => n.status === "running");
+  const pruned = nodes.filter((n) => n.status === "pruned");
+  const best = tree.bestNode;
+
+  console.log(`
+📊 minmaxer status
+
+Total nodes:      ${nodes.length}
+Completed:        ${completed.length}
+Running:          ${running.length}
+Failed:           ${failed.length}
+Pruned:           ${pruned.length}
+Best score:       ${best?.score?.toFixed(6) ?? "N/A"}
+Best node:        ${best ? `[${best.id}] "${best.description}"` : "N/A"}
+Experiments run:  ${tree.totalExperiments}
+`);
+}
+
+async function handleTree(_args: string[]) {
+  const projectDir = resolveProjectDir(_args);
+  const tree = await ResearchTree.load(projectDir);
+  console.log("\n" + tree.formatAsciiTree() + "\n");
+}
+
+async function handleBest(_args: string[]) {
+  const projectDir = resolveProjectDir(_args);
+  const tree = await ResearchTree.load(projectDir);
+  const best = tree.bestNode;
+
+  if (!best) {
+    console.log("No completed experiments yet.");
+    return;
+  }
+
+  console.log(`\n★ Best node: [${best.id}]`);
+  console.log(`  Score:       ${best.score?.toFixed(6)}`);
+  console.log(`  Description: ${best.description}`);
+  console.log(`  Source:      ${best.source}`);
+  console.log(`  Depth:       ${best.depth}`);
+  console.log(`  Branch:      ${best.branchName}`);
+  console.log(`\nAncestry:\n${tree.formatTrajectory(best.id)}\n`);
+}
+
+async function handleAddIdea(args: string[]) {
+  const idea = args[0];
+  if (!idea) {
+    console.error("Usage: minmaxer add-idea \"description of your idea\"");
+    process.exit(1);
+  }
+
+  const projectDir = resolveProjectDir(args.slice(1));
+  const config = await loadConfig(projectDir, []);
+  const ideasPath = resolve(projectDir, config.ideasFile);
+
+  await appendIdea(ideasPath, idea);
+  console.log(`Added idea: "${idea}"`);
+}
+
+async function handleReset(args: string[]) {
+  const projectDir = resolveProjectDir(args);
+  const worktreesDir = resolve(projectDir, "worktrees");
+  const treeFile = resolve(projectDir, "tree.json");
+  const stateDir = resolve(projectDir, ".minmaxer");
+  const logFile = resolve(projectDir, "experiments.log");
+  const reflectionFile = resolve(projectDir, "reflection.md");
+  const strategiesDir = resolve(projectDir, "strategies");
+  const checkpointsDir = resolve(projectDir, "checkpoints");
+
+  let cleaned = 0;
+
+  if (existsSync(worktreesDir)) {
+    const entries = readdirSync(worktreesDir);
+    for (const entry of entries) {
+      try {
+        await gitExec(projectDir, ["worktree", "remove", resolve(worktreesDir, entry), "--force"]);
+        cleaned++;
+      } catch {}
+    }
+    await rm(worktreesDir, { recursive: true, force: true });
+  }
+
+  try {
+    const branches = (await gitExec(projectDir, ["branch", "--list", "research/*"])).split("\n").map((b) => b.trim()).filter(Boolean);
+    for (const branch of branches) {
+      await gitExec(projectDir, ["branch", "-D", branch]).catch(() => {});
+      cleaned++;
+    }
+  } catch {}
+
+  for (const path of [treeFile, logFile, reflectionFile]) {
+    if (existsSync(path)) {
+      await unlink(path);
+      cleaned++;
+    }
+  }
+
+  for (const dir of [stateDir, strategiesDir, checkpointsDir]) {
+    if (existsSync(dir)) {
+      await rm(dir, { recursive: true, force: true });
+      cleaned++;
+    }
+  }
+
+  console.log(`✅ Reset complete. Cleaned ${cleaned} item(s).`);
+  console.log("Your config, eval, strategy, and resources are untouched.");
+}
+
+function resolveProjectDir(args: string[]): string {
+  const dirIdx = args.indexOf("--dir");
+  if (dirIdx !== -1 && args[dirIdx + 1]) return resolve(args[dirIdx + 1]);
+  return process.cwd();
+}
+
+async function loadConfig(projectDir: string, args: string[]): Promise<IConfig> {
+  let fileConfig: Partial<IConfig> = {};
+
+  const configPath = resolve(projectDir, "minmaxer.config.ts");
+  if (existsSync(configPath)) {
+    try {
+      const mod = await import(configPath);
+      fileConfig = mod.default ?? mod;
+    } catch {
+      // Use defaults if config can't be loaded
+    }
+  }
+
+  const config: IConfig = { ...DEFAULT_CONFIG, ...fileConfig };
+
+  const concurrencyIdx = args.indexOf("--concurrency");
+  if (concurrencyIdx !== -1 && args[concurrencyIdx + 1]) {
+    config.concurrency = parseInt(args[concurrencyIdx + 1], 10);
+  }
+
+  const depthIdx = args.indexOf("--max-depth");
+  if (depthIdx !== -1 && args[depthIdx + 1]) {
+    config.maxDepth = parseInt(args[depthIdx + 1], 10);
+  }
+
+  if (args.includes("--verbose")) config.verbose = true;
+
+  return config;
+}
+
+function isBuiltinPlugin(name: string): boolean {
+  return ["reflection", "multi-trial", "checkpoint", "dashboard", "arena"].includes(name);
+}
+
+async function updateConfigFile(projectDir: string, pluginName: string, pluginDefaults: Record<string, unknown>) {
+  const configPath = resolve(projectDir, "minmaxer.config.ts");
+  if (!existsSync(configPath)) return;
+
+  const mod = await loadFile(configPath);
+  const config = mod.exports.default;
+
+  const entry: Record<string, unknown> = { name: pluginName };
+  if (Object.keys(pluginDefaults).length > 0) entry.config = pluginDefaults;
+
+  if (!config.plugins) config.plugins = [];
+  config.plugins.push(entry);
+
+  await writeConfigFile(mod, configPath);
+}
+
+async function removeFromConfigFile(projectDir: string, pluginName: string) {
+  const configPath = resolve(projectDir, "minmaxer.config.ts");
+  if (!existsSync(configPath)) return;
+
+  const mod = await loadFile(configPath);
+  const config = mod.exports.default;
+
+  if (!config.plugins) return;
+
+  const plugins = config.plugins as any[];
+  for (let i = plugins.length - 1; i >= 0; i--) {
+    const entry = plugins[i];
+    const name = typeof entry === "string" ? entry : entry.name;
+    if (name === pluginName) plugins.splice(i, 1);
+  }
+
+  await writeConfigFile(mod, configPath);
+}
+
+main().catch((err) => {
+  console.error("Fatal error:", err);
+  process.exit(1);
+});
