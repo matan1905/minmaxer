@@ -14,7 +14,6 @@ import type {
   IConfig,
 } from "./types";
 import type { ResearchTree } from "./tree";
-import { openStrategyRepl, type IStrategyRepl } from "./strategy-repl";
 
 const EXPERIMENT_LOG = "experiments.log";
 const STRATEGY_RUNNER = resolve(dirname(import.meta.dir), "src", "strategy-runner.ts");
@@ -96,37 +95,21 @@ export async function defaultRunEval(ctx: IRunEvalCtx): Promise<IEvalResult> {
     throw new Error(`eval.ts must export an 'evaluate' function`);
   }
 
-  let repl: IStrategyRepl | undefined;
-  try {
-    const isolatedStrategy = async (state?: unknown) => {
-      if (state === undefined) {
-        return runStrategyIsolated(strategyPath, resourcesDir, undefined);
-      }
-      repl ??= await openStrategyRepl(strategyPath, resourcesDir);
-      return repl.ask(state);
-    };
-    const result = await evalModule.evaluate(isolatedStrategy, resources, evalContext);
+  const isolatedStrategy = async () => runStrategyIsolated(strategyPath, resourcesDir);
+  const result = await evalModule.evaluate(isolatedStrategy, resources, evalContext);
 
-    if (typeof result?.score !== "number") {
-      throw new Error(`evaluate() must return { score: number }`);
-    }
-    return result;
-  } finally {
-    repl?.close();
+  if (typeof result?.score !== "number") {
+    throw new Error(`evaluate() must return { score: number }`);
   }
+  return result;
 }
 
-function runStrategyIsolated(strategyPath: string, resourcesDir: string, state: unknown): Promise<unknown> {
+function runStrategyIsolated(strategyPath: string, resourcesDir: string): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const proc = spawn("bun", ["run", STRATEGY_RUNNER, strategyPath, resourcesDir], {
-      stdio: ["pipe", "pipe", "pipe"],
+      stdio: ["ignore", "pipe", "pipe"],
       timeout: STRATEGY_TIMEOUT_MS,
     });
-
-    if (state !== undefined) {
-      proc.stdin.write(JSON.stringify(state), "utf-8");
-    }
-    proc.stdin.end();
 
     let stdout = "";
     let stderr = "";

@@ -12,10 +12,10 @@ interface IEvalResult {
 
 type IEvalContext = Record<string, unknown>;
 
-type StrategyFn = (state?: unknown) => Promise<unknown>;
+type StrategyFn = (resources: IResources) => Promise<unknown>;
 
 export async function evaluate(strategyFn: StrategyFn, resources: IResources, context?: IEvalContext): Promise<IEvalResult> {
-  const result = await strategyFn();
+  const result = await strategyFn(resources);
 
   // TODO: score the result
   const score = 0;
