@@ -76,7 +76,7 @@ export async function runExperiment(
     });
 
     const diff = await captureStrategyDiff(workDir, config.strategyFile);
-    await appendExperimentLog(workDir, node, result, diff);
+    await appendExperimentLog(projectDir, node, result, diff);
 
     tree.markCompleted(node.id, score, result.metadata);
     await tree.save();
@@ -90,7 +90,7 @@ export async function runExperiment(
     if (msg === "Aborted") {
       log(node, "aborted");
     } else {
-      await appendExperimentLog(workDir, node, null, null, msg).catch(() => {});
+      await appendExperimentLog(projectDir, node, null, null, msg).catch(() => {});
     }
     tree.markFailed(node.id, msg);
     await tree.save().catch(() => {});

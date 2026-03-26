@@ -1,7 +1,8 @@
 import { existsSync } from "fs";
 import { readFile, readdir, stat } from "fs/promises";
 import { resolve, join, dirname } from "path";
-import { spawn } from "child_process";
+import { spawn, type ChildProcess } from "child_process";
+import { createInterface, type Interface as ReadlineInterface } from "readline";
 import type {
   ISelectCandidatesCtx,
   IBuildPromptCtx,
@@ -18,6 +19,7 @@ import type { ResearchTree } from "./tree";
 const EXPERIMENT_LOG = "experiments.log";
 const STRATEGY_RUNNER = resolve(dirname(import.meta.dir), "src", "strategy-runner.ts");
 const STRATEGY_TIMEOUT_MS = 60_000;
+const STRATEGY_STARTUP_TIMEOUT_MS = 30_000;
 
 export async function defaultSelectCandidates(ctx: ISelectCandidatesCtx): Promise<ITreeNode[]> {
   return ctx.tree.selectExpansionCandidates(ctx.count, ctx.config.maxDepth, ctx.config.explorationConstant);
@@ -67,7 +69,24 @@ async function buildSystemPrompt(
 
   const resourcesNote = `\n\n## Resources\n\nRead-only resources are at: \`${resolve(config.resourcesDir)}\`\n**DO NOT modify any files in the resources directory.**`;
   const strategyNote = `\n\n## Your Task\n\nYou must modify ONLY \`${config.strategyFile}\`. Do not modify \`${config.evalFile}\` or any other files.\nThe strategy function is called by eval to produce a score. Your goal is to maximize that score.\n\nCurrent branch trajectory:\n\`\`\`\n${trajectory}\n\`\`\``;
-  const logNote = `\n\n## Experiment History\n\nRead \`${EXPERIMENT_LOG}\` for the detailed log of previous experiments on this branch — what was changed, the diffs, and the scores. Study it before making changes.`;
+
+  let logNote = "";
+  const logPath = resolve(projectDir, EXPERIMENT_LOG);
+  if (existsSync(logPath)) {
+    try {
+      let logContent = await readFile(logPath, "utf-8");
+      if (logContent.trim()) {
+        // Truncate to last 12000 chars to stay within prompt limits
+        if (logContent.length > 12000) logContent = logContent.slice(-12000);
+        logNote = `\n\n## Experiment History\n\nBelow is the log of previous experiments — what was changed, the diffs, and the scores. Study it before making changes.\n\n\`\`\`\n${logContent}\n\`\`\``;
+      }
+    } catch {
+      // Log may not be readable
+    }
+  }
+  if (!logNote) {
+    logNote = `\n\n## Experiment History\n\nNo previous experiments recorded yet.`;
+  }
 
   return agentsContent + resourcesNote + strategyNote + logNote;
 }
@@ -95,38 +114,156 @@ export async function defaultRunEval(ctx: IRunEvalCtx): Promise<IEvalResult> {
     throw new Error(`eval.ts must export an 'evaluate' function`);
   }
 
-  const isolatedStrategy = async () => runStrategyIsolated(strategyPath, resourcesDir);
-  const result = await evalModule.evaluate(isolatedStrategy, resources, evalContext);
+  const handle = await spawnStrategyProcess(strategyPath, resourcesDir);
+  try {
+    const isolatedStrategy = async () => callStrategy(handle);
+    const result = await evalModule.evaluate(isolatedStrategy, resources, evalContext);
 
-  if (typeof result?.score !== "number") {
-    throw new Error(`evaluate() must return { score: number }`);
+    if (typeof result?.score !== "number") {
+      throw new Error(`evaluate() must return { score: number }`);
+    }
+    return result;
+  } finally {
+    killStrategyProcess(handle);
   }
-  return result;
 }
 
-function runStrategyIsolated(strategyPath: string, resourcesDir: string): Promise<unknown> {
+interface StrategyProcessHandle {
+  proc: ChildProcess;
+  rl: ReadlineInterface;
+  lines: string[];
+  waiters: Array<(line: string) => void>;
+  dead: boolean;
+  deathReason: string | null;
+}
+
+function spawnStrategyProcess(strategyPath: string, resourcesDir: string): Promise<StrategyProcessHandle> {
   return new Promise((resolve, reject) => {
     const proc = spawn("bun", ["run", STRATEGY_RUNNER, strategyPath, resourcesDir], {
-      stdio: ["ignore", "pipe", "pipe"],
-      timeout: STRATEGY_TIMEOUT_MS,
+      stdio: ["pipe", "pipe", "pipe"],
     });
 
-    let stdout = "";
+    const handle: StrategyProcessHandle = {
+      proc,
+      rl: createInterface({ input: proc.stdout! }),
+      lines: [],
+      waiters: [],
+      dead: false,
+      deathReason: null,
+    };
+
     let stderr = "";
-    proc.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString()));
-    proc.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
+    proc.stderr!.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
+
+    const markDead = (reason: string) => {
+      if (handle.dead) return;
+      handle.dead = true;
+      handle.deathReason = reason;
+      // Reject all pending waiters
+      for (const waiter of handle.waiters) {
+        waiter(""); // empty line signals error; callStrategy checks handle.dead
+      }
+      handle.waiters.length = 0;
+    };
+
+    proc.on("error", (err) => {
+      markDead(err.message);
+      reject(err);
+    });
 
     proc.on("close", (code) => {
-      if (code !== 0) return reject(new Error(`Strategy subprocess failed: ${stderr.trim() || `exit code ${code}`}`));
-      try {
-        resolve(JSON.parse(stdout));
-      } catch {
-        reject(new Error(`Strategy returned invalid JSON: ${stdout.slice(0, 200)}`));
+      markDead(stderr.trim() || `Strategy process exited with code ${code}`);
+    });
+
+    handle.rl.on("line", (line: string) => {
+      if (handle.waiters.length > 0) {
+        const waiter = handle.waiters.shift()!;
+        waiter(line);
+      } else {
+        handle.lines.push(line);
       }
     });
 
-    proc.on("error", reject);
+    // Wait for the "ready" signal
+    const startupTimeout = setTimeout(() => {
+      markDead("Strategy process failed to start within timeout");
+      proc.kill();
+      reject(new Error("Strategy process failed to start within timeout"));
+    }, STRATEGY_STARTUP_TIMEOUT_MS);
+
+    const readLine = (): Promise<string> => {
+      if (handle.lines.length > 0) return Promise.resolve(handle.lines.shift()!);
+      if (handle.dead) return Promise.resolve("");
+      return new Promise((res) => handle.waiters.push(res));
+    };
+
+    readLine().then((line) => {
+      clearTimeout(startupTimeout);
+      if (handle.dead) {
+        return reject(new Error(`Strategy process died during startup: ${handle.deathReason}`));
+      }
+      try {
+        const msg = JSON.parse(line);
+        if (msg.ready) {
+          resolve(handle);
+        } else {
+          proc.kill();
+          reject(new Error(`Strategy process sent unexpected startup message: ${line.slice(0, 200)}`));
+        }
+      } catch {
+        proc.kill();
+        reject(new Error(`Strategy process sent invalid JSON during startup: ${line.slice(0, 200)}`));
+      }
+    });
   });
+}
+
+function callStrategy(handle: StrategyProcessHandle): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    if (handle.dead) {
+      return reject(new Error(`Strategy process is dead: ${handle.deathReason}`));
+    }
+
+    const timeout = setTimeout(() => {
+      killStrategyProcess(handle);
+      reject(new Error("Strategy call timed out"));
+    }, STRATEGY_TIMEOUT_MS);
+
+    const readLine = (): Promise<string> => {
+      if (handle.lines.length > 0) return Promise.resolve(handle.lines.shift()!);
+      if (handle.dead) return Promise.resolve("");
+      return new Promise((res) => handle.waiters.push(res));
+    };
+
+    // Send a request (the content doesn't matter; just a trigger)
+    handle.proc.stdin!.write("{}\n");
+
+    readLine().then((line) => {
+      clearTimeout(timeout);
+      if (handle.dead) {
+        return reject(new Error(`Strategy process died during call: ${handle.deathReason}`));
+      }
+      try {
+        const msg = JSON.parse(line);
+        if (msg.ok) {
+          resolve(msg.result);
+        } else {
+          reject(new Error(`Strategy execution failed: ${msg.error}`));
+        }
+      } catch {
+        reject(new Error(`Strategy returned invalid JSON: ${line.slice(0, 200)}`));
+      }
+    });
+  });
+}
+
+function killStrategyProcess(handle: StrategyProcessHandle) {
+  if (handle.dead) return;
+  handle.dead = true;
+  handle.deathReason = "killed by parent";
+  handle.rl.close();
+  handle.proc.stdin!.end();
+  handle.proc.kill();
 }
 
 export async function defaultResolveScore(ctx: IResolveScoreCtx): Promise<number> {

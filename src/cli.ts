@@ -285,6 +285,23 @@ Best score:       ${best?.score?.toFixed(6) ?? "N/A"}
 Best node:        ${best ? `[${best.id}] "${best.description}"` : "N/A"}
 Experiments run:  ${tree.totalExperiments}
 `);
+
+  // Show recent experiment history
+  const recentNodes = [...completed, ...failed]
+    .sort((a, b) => (a.completedAt ?? a.createdAt).localeCompare(b.completedAt ?? b.createdAt))
+    .slice(-15);
+
+  if (recentNodes.length > 0) {
+    console.log("Recent experiments:");
+    console.log("─".repeat(80));
+    for (const node of recentNodes) {
+      const status = node.status === "completed" ? `✓ ${node.score!.toFixed(6)}` : `✗ FAILED`;
+      const src = node.source.padEnd(10);
+      const desc = node.description.length > 50 ? node.description.slice(0, 47) + "..." : node.description;
+      console.log(`  [${node.id}] ${status}  ${src} ${desc}`);
+    }
+    console.log("");
+  }
 }
 
 async function handleTree(_args: string[]) {
