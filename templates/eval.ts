@@ -12,7 +12,7 @@ interface IEvalResult {
 
 type IEvalContext = Record<string, unknown>;
 
-type StrategyFn = (resources: IResources) => Promise<unknown>;
+type StrategyFn = (resources: IResources, input?: any) => Promise<unknown>;
 
 export async function evaluate(strategyFn: StrategyFn, resources: IResources, context?: IEvalContext): Promise<IEvalResult> {
   const result = await strategyFn(resources);

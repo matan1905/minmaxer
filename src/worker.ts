@@ -43,7 +43,7 @@ export async function runExperiment(
 
       checkAborted(signal);
 
-      const commitInstruction = `\n\nAfter modifying ${config.strategyFile}, commit your changes with a short descriptive message summarizing what you changed (e.g. "add full basic strategy table with soft hand logic"). Do NOT use generic messages like "update strategy".`;
+      const commitInstruction = `\n\nAfter modifying ${config.strategyFile}, commit your changes with a short descriptive message summarizing what you changed (e.g. "add full basic strategy table with soft hand logic"). Do NOT use generic messages like "update strategy".\n\nIMPORTANT: Once you commit, you are DONE. Do not run the eval, do not analyze results, do not iterate. The framework evaluates your changes automatically after you finish.`;
       await runPiAgent(worktreePath, systemPrompt, taskPrompt + commitInstruction, config, signal, node.id);
 
       checkAborted(signal);

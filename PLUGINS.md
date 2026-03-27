@@ -225,7 +225,7 @@ export async function evaluate(strategyFn, resources, context) {
   const mt = context?.["multi-trial"];
   const previousMoves = mt?.previousResults?.map(r => r.metadata?.opponentMove) ?? [];
   const opponentMove = titForTat(previousMoves);
-  const myMove = await strategyFn(resources);
+  const myMove = await strategyFn(resources, { opponentMove });
   const score = resolve(myMove, opponentMove);
   return { score, metadata: { opponentMove } };
 }
@@ -278,13 +278,14 @@ Enables head-to-head competition between strategies using Elo ratings. Strategie
 
 **Phases:** Wraps `runEval` (injects opponents into `evalContext.arena`), `resolveScore` (updates Elo), `selectCandidates` (Elo-based selection), `buildPrompt` (adds competition context).
 
-The eval function receives opponents via `context.arena` (namespaced by plugin key):
+The eval function receives isolated opponent strategy functions via `context.arena` (namespaced by plugin key). Opponents run in their own subprocesses, just like the main strategy:
 
 ```typescript
 export async function evaluate(strategyFn, resources, context) {
   const { opponent } = context.arena;
-  const myResult = await strategyFn(resources);
-  const opponentResult = await opponent(resources);
+  const gameState = generateGameState();
+  const myResult = await strategyFn(resources, gameState);
+  const opponentResult = await opponent(resources, gameState);
   return { score: myResult > opponentResult ? 1 : -1 };
 }
 ```

@@ -49,7 +49,7 @@ export async function evaluate(strategyFn: StrategyFn, resources: IResources): P
   const items = JSON.parse(await resources.readFile("items.json"));
   const weightLimit = 40 + Math.floor(Math.random() * 21);
 
-  const picked = (await strategyFn(resources)) as string[];
+  const picked = (await strategyFn(resources, { weightLimit })) as string[];
 
   let totalWeight = 0;
   let totalValue = 0;
@@ -65,20 +65,21 @@ export async function evaluate(strategyFn: StrategyFn, resources: IResources): P
 }
 ```
 
-The weight limit varies randomly between 40–60kg on each evaluation. This means the strategy needs to make smart decisions about item selection rather than just memorizing a fixed answer — it has to work well across different limits.
+The weight limit varies randomly between 40–60kg on each evaluation, and is passed to the strategy via the `input` parameter. This means the strategy can adapt to each specific limit rather than guessing.
 
 ## 4. Write a baseline strategy
 
 Replace the `strategy` function in `strategy.ts` (keep the type declarations):
 
 ```typescript
-export async function strategy(resources: IResources): Promise<string[]> {
+export async function strategy(resources: IResources, input?: any): Promise<string[]> {
   const items = JSON.parse(await resources.readFile("items.json"));
+  const weightLimit = input?.weightLimit ?? 40;
   const picked: string[] = [];
   let weight = 0;
 
   for (const item of items) {
-    if (weight + item.weight <= 40) {
+    if (weight + item.weight <= weightLimit) {
       picked.push(item.name);
       weight += item.weight;
     }

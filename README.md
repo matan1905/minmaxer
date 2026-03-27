@@ -47,19 +47,19 @@ Edit `eval.ts` — this is the only file you write. It imports the strategy func
 
 ```typescript
 export async function evaluate(strategyFn: StrategyFn, resources: IResources, context?: IEvalContext): Promise<IEvalResult> {
-  const result = await strategyFn(resources);
+  const result = await strategyFn(resources, { hand: dealHand() });
   return { score: computeScore(result) };
 }
 ```
 
-The optional `context` parameter receives data from plugins, namespaced by plugin key (e.g. `context.arena`, `context["multi-trial"]`).
+The `strategyFn` accepts an optional second argument — any JSON-serializable data you want to pass per call (game state, dealt hand, scenario config, etc.). The optional `context` parameter receives data from plugins, namespaced by plugin key (e.g. `context.arena`, `context["multi-trial"]`).
 
 ### Write a baseline strategy
 
 Edit `strategy.ts` with a starting implementation. The AI will modify this file to maximize your eval score:
 
 ```typescript
-export async function strategy(resources: IResources): Promise<unknown> {
+export async function strategy(resources: IResources, input?: any): Promise<unknown> {
   return {};
 }
 ```
@@ -82,6 +82,9 @@ minmaxer status                   Show current tree status
 minmaxer tree                     Print the experiment tree
 minmaxer best                     Show the best node and its ancestry
 minmaxer add-idea "description"   Add a human idea to explore
+minmaxer ls                       List all strategies with scores
+minmaxer checkout <id>            Checkout a strategy by node ID
+minmaxer eval                     Evaluate the current strategy with logs
 minmaxer add-plugin <name>        Add a plugin to the project
 minmaxer remove-plugin <name>     Remove a plugin from the project
 ```

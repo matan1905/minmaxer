@@ -51,7 +51,7 @@ export interface IIdea {
 
 export type IEvalContext = Record<string, unknown>;
 
-export type StrategyFn = (resources: IResources) => Promise<unknown>;
+export type StrategyFn = (resources: IResources, input?: any) => Promise<unknown>;
 
 export type Middleware<TCtx, TResult> = (
   context: TCtx,
@@ -176,6 +176,10 @@ export interface IConfig {
   piExtensions?: string[];
   piSkills?: boolean;
   plugins?: PluginSpec[];
+  /** Max wall-clock time (ms) for a single agent session. 0 = no limit. Default: 300000 (5 min). */
+  agentTimeout?: number;
+  /** Max number of LLM turns (tool-call rounds) per agent session. 0 = no limit. Default: 30. */
+  maxAgentTurns?: number;
 }
 
 export const DEFAULT_CONFIG: IConfig = {
@@ -190,6 +194,8 @@ export const DEFAULT_CONFIG: IConfig = {
   ideasFile: "ideas.md",
   agentsFile: "AGENTS.md",
   verbose: false,
+  agentTimeout: 5 * 60 * 1000,
+  maxAgentTurns: 30,
   plugins: [
     { name: "reflection", config: { interval: 10 } },
     { name: "dashboard" },

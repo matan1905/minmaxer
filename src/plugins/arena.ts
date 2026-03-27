@@ -10,7 +10,9 @@ import type {
   IEvalResult,
   IPromptResult,
   ITreeNode,
+  StrategyFn,
 } from "../types";
+import { createIsolatedStrategyFn, type IIsolatedStrategy } from "../defaults";
 
 interface IEloEntry {
   id: string;
@@ -58,20 +60,28 @@ export default function (ctx: IPluginContext) {
     if (registry.length === 0) return next(context);
 
     const opponents = pickOpponents(registry, opponentsPerEval);
-    const opponentFns = await Promise.all(
-      opponents.map(async (entry) => {
-        const mod = await import(entry.strategyPath);
-        return mod.strategy as (...args: any[]) => Promise<unknown>;
-      })
-    );
+    const resourcesDir = resolve(ctx.projectDir, ctx.config.resourcesDir);
 
-    ctx.setEvalContext(context, {
-      opponent: opponentFns[0] ?? null,
-      opponents: opponentFns,
-      opponentIds: opponents.map((o) => o.id),
-    });
+    const isolatedOpponents: IIsolatedStrategy[] = [];
+    try {
+      for (const entry of opponents) {
+        isolatedOpponents.push(await createIsolatedStrategyFn(entry.strategyPath, resourcesDir));
+      }
 
-    return next(context);
+      const opponentFns: StrategyFn[] = isolatedOpponents.map((iso) => iso.fn);
+
+      ctx.setEvalContext(context, {
+        opponent: opponentFns[0] ?? null,
+        opponents: opponentFns,
+        opponentIds: opponents.map((o) => o.id),
+      });
+
+      return await next(context);
+    } finally {
+      for (const iso of isolatedOpponents) {
+        iso.cleanup();
+      }
+    }
   });
 
   ctx.wrap("resolveScore", async (context: IResolveScoreCtx, next) => {

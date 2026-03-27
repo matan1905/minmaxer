@@ -57,6 +57,11 @@ class LineBuffer {
   }
 }
 
+function log(msg: string) {
+  const ts = new Date().toISOString().slice(11, 19);
+  console.log(`[${ts}] ${msg}`);
+}
+
 export function resolveModel(config: IConfig) {
   if (!config.piProvider || !config.piModel) return undefined;
   return getModel(config.piProvider as any, config.piModel as any);
@@ -90,8 +95,44 @@ export async function runPiAgent(cwd: string, systemPrompt: string, userPrompt: 
   if (signal?.aborted) throw new Error("Aborted");
 
   const { session } = await createSession(cwd, systemPrompt, config);
-  const abortHandler = () => { session.dispose(); };
 
+  // Create a local abort controller that we control for timeout/turn-limit,
+  // chained to the external signal so either can stop the agent.
+  const localAbort = new AbortController();
+  const abortHandler = () => { localAbort.abort(); };
+
+  if (signal) signal.addEventListener("abort", abortHandler, { once: true });
+  const disposeOnAbort = () => { session.dispose(); };
+  localAbort.signal.addEventListener("abort", disposeOnAbort, { once: true });
+
+  // --- Wall-clock timeout ---
+  const timeout = config.agentTimeout ?? 5 * 60 * 1000;
+  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+  let limitReason: string | undefined;
+  if (timeout > 0) {
+    timeoutHandle = setTimeout(() => {
+      limitReason = `agent timed out after ${timeout}ms`;
+      if (nodeId) log(`[${nodeId}] ${limitReason}, aborting`);
+      localAbort.abort();
+    }, timeout);
+  }
+
+  // --- Turn counting ---
+  const maxTurns = config.maxAgentTurns ?? 30;
+  let turnCount = 0;
+
+  session.subscribe((event) => {
+    if (event.type === "turn_end") {
+      turnCount++;
+      if (maxTurns > 0 && turnCount >= maxTurns) {
+        limitReason = `agent exceeded max turns (${maxTurns})`;
+        if (nodeId) log(`[${nodeId}] ${limitReason}, aborting`);
+        localAbort.abort();
+      }
+    }
+  });
+
+  // --- Verbose logging (optional) ---
   if (config.verbose && nodeId) {
     const color = getNodeColor(nodeId);
     const prefix = `${color}[${nodeId}]${RESET}`;
@@ -115,20 +156,16 @@ export async function runPiAgent(cwd: string, systemPrompt: string, userPrompt: 
     });
   }
 
-  if (signal) signal.addEventListener("abort", abortHandler, { once: true });
-
   try {
-    if (signal) {
-      const abortPromise = new Promise<never>((_, reject) => {
-        if (signal.aborted) return reject(new Error("Aborted"));
-        signal.addEventListener("abort", () => reject(new Error("Aborted")), { once: true });
-      });
-      await Promise.race([session.prompt(userPrompt), abortPromise]);
-    } else {
-      await session.prompt(userPrompt);
-    }
+    const abortPromise = new Promise<never>((_, reject) => {
+      if (localAbort.signal.aborted) return reject(new Error(limitReason ?? "Aborted"));
+      localAbort.signal.addEventListener("abort", () => reject(new Error(limitReason ?? "Aborted")), { once: true });
+    });
+    await Promise.race([session.prompt(userPrompt), abortPromise]);
   } finally {
+    if (timeoutHandle) clearTimeout(timeoutHandle);
     if (signal) signal.removeEventListener("abort", abortHandler);
+    localAbort.signal.removeEventListener("abort", disposeOnAbort);
     session.dispose();
   }
 }

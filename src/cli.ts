@@ -3,6 +3,8 @@
 import { resolve, dirname } from "path";
 import { existsSync, mkdirSync, cpSync, writeFileSync, readdirSync } from "fs";
 import { rm, unlink } from "fs/promises";
+import { spawn } from "child_process";
+import { createInterface } from "readline";
 import { loadFile, writeFile as writeConfigFile } from "magicast";
 import { ResearchTree } from "./tree";
 import { Orchestrator } from "./orchestrator";
@@ -10,12 +12,13 @@ import { PluginManager, normalizePluginSpec } from "./plugins";
 import { appendIdea } from "./ideas";
 import { gitExec } from "./worker";
 import { resolveModel } from "./pi";
-import { DEFAULT_CONFIG, type IConfig } from "./types";
+import { DEFAULT_CONFIG, type IConfig, type IResources } from "./types";
 import {
   defaultSelectCandidates,
   defaultBuildPrompt,
   defaultRunEval,
   defaultResolveScore,
+  createResources,
 } from "./defaults";
 import { defaultGenerateHypothesis } from "./hypothesis";
 
@@ -41,6 +44,9 @@ async function main() {
     case "add-plugin": return handleAddPlugin(args.slice(1));
     case "remove-plugin": return handleRemovePlugin(args.slice(1));
     case "reset": return handleReset(args.slice(1));
+    case "ls": return handleLs(args.slice(1));
+    case "checkout": return handleCheckout(args.slice(1));
+    case "eval": return handleEval(args.slice(1));
     default:
       console.error(`Unknown command: ${command}`);
       printUsage();
@@ -65,6 +71,9 @@ Commands:
   add-plugin <name>        Add a plugin to the project
   remove-plugin <name>     Remove a plugin from the project
   reset                    Remove all worktrees, tree state, and plugin data
+  ls                       List all strategies with scores
+  checkout <id>            Checkout a strategy branch by node ID
+  eval                     Evaluate the current strategy and show logs
 
 Run options:
   --concurrency <n>        Number of parallel workers (default: 3)
@@ -356,6 +365,12 @@ async function handleReset(args: string[]) {
 
   let cleaned = 0;
 
+  // Return to main branch before deleting research branches
+  const currentBranch = (await gitExec(projectDir, ["rev-parse", "--abbrev-ref", "HEAD"])).trim();
+  if (currentBranch !== "main" && currentBranch.startsWith("research/")) {
+    await gitExec(projectDir, ["checkout", "main"]);
+  }
+
   if (existsSync(worktreesDir)) {
     const entries = readdirSync(worktreesDir);
     for (const entry of entries) {
@@ -391,6 +406,283 @@ async function handleReset(args: string[]) {
 
   console.log(`✅ Reset complete. Cleaned ${cleaned} item(s).`);
   console.log("Your config, eval, strategy, and resources are untouched.");
+}
+
+async function handleEval(args: string[]) {
+  const projectDir = resolveProjectDir(args);
+  const config = await loadConfig(projectDir, args);
+
+  const evalPath = resolve(projectDir, config.evalFile);
+  const strategyPath = resolve(projectDir, config.strategyFile);
+  const resourcesDir = resolve(projectDir, config.resourcesDir);
+
+  if (!existsSync(evalPath)) {
+    console.error(`❌ Eval file not found: ${evalPath}`);
+    process.exit(1);
+  }
+  if (!existsSync(strategyPath)) {
+    console.error(`❌ Strategy file not found: ${strategyPath}`);
+    process.exit(1);
+  }
+
+  let currentBranch = "";
+  try {
+    currentBranch = (await gitExec(projectDir, ["rev-parse", "--abbrev-ref", "HEAD"])).trim();
+  } catch {}
+
+  console.log(`\nEvaluating strategy in: ${projectDir}`);
+  if (currentBranch) console.log(`Branch: ${currentBranch}`);
+  console.log("─".repeat(60));
+
+  const STRATEGY_RUNNER = resolve(dirname(import.meta.dir), "src", "strategy-runner.ts");
+  const strategyProc = spawn("bun", ["run", STRATEGY_RUNNER, strategyPath, resourcesDir], {
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+
+  // Pipe strategy stderr to terminal with prefix
+  let strategyStderr = "";
+  strategyProc.stderr!.on("data", (chunk: Buffer) => {
+    const text = chunk.toString();
+    strategyStderr += text;
+    for (const line of text.split("\n").filter(Boolean)) {
+      console.error(`  [strategy] ${line}`);
+    }
+  });
+
+  // Set up line reader for strategy stdout (IPC)
+  const rl = createInterface({ input: strategyProc.stdout! });
+  const lineBuffer: string[] = [];
+  const lineWaiters: Array<(line: string) => void> = [];
+  let dead = false;
+
+  rl.on("line", (line: string) => {
+    if (lineWaiters.length > 0) {
+      lineWaiters.shift()!(line);
+    } else {
+      lineBuffer.push(line);
+    }
+  });
+
+  strategyProc.on("close", (code) => {
+    dead = true;
+    for (const w of lineWaiters) w("");
+    lineWaiters.length = 0;
+  });
+
+  const readLine = (): Promise<string> => {
+    if (lineBuffer.length > 0) return Promise.resolve(lineBuffer.shift()!);
+    if (dead) return Promise.resolve("");
+    return new Promise((res) => lineWaiters.push(res));
+  };
+
+  // Wait for strategy ready signal
+  const readyLine = await Promise.race([
+    readLine(),
+    new Promise<string>((_, reject) =>
+      setTimeout(() => reject(new Error("Strategy process failed to start within 30s")), 30_000)
+    ),
+  ]);
+
+  if (dead || !readyLine) {
+    console.error(`\n❌ Strategy process failed to start.`);
+    if (strategyStderr) console.error(strategyStderr);
+    process.exit(1);
+  }
+
+  try {
+    const msg = JSON.parse(readyLine);
+    if (!msg.ready) throw new Error(`Unexpected startup message: ${readyLine}`);
+  } catch (err) {
+    if (err instanceof SyntaxError) {
+      console.error(`\n❌ Strategy process sent invalid startup message: ${readyLine}`);
+    } else {
+      console.error(`\n❌ ${err instanceof Error ? err.message : err}`);
+    }
+    strategyProc.kill();
+    process.exit(1);
+  }
+
+  // Build the strategy function that proxies over IPC
+  const strategyFn = async (_resources: IResources, input?: any): Promise<unknown> => {
+    if (dead) throw new Error(`Strategy process is dead`);
+
+    strategyProc.stdin!.write(JSON.stringify({ input }) + "\n");
+
+    const line = await Promise.race([
+      readLine(),
+      new Promise<string>((_, reject) =>
+        setTimeout(() => reject(new Error("Strategy call timed out (60s)")), 60_000)
+      ),
+    ]);
+
+    if (dead || !line) throw new Error(`Strategy process died during call`);
+
+    const result = JSON.parse(line);
+    if (result.ok) return result.result;
+    throw new Error(`Strategy execution failed: ${result.error}`);
+  };
+
+  // Intercept console methods to prefix eval logs
+  const origLog = console.log;
+  const origError = console.error;
+  const origWarn = console.warn;
+
+  console.log = (...args: any[]) => origLog("  [eval]", ...args);
+  console.error = (...args: any[]) => origError("  [eval]", ...args);
+  console.warn = (...args: any[]) => origWarn("  [eval]", ...args);
+
+  let score: number | undefined;
+  let summary: string | undefined;
+  let metadata: Record<string, unknown> | undefined;
+
+  try {
+    const resources = createResources(resourcesDir);
+    const cacheBuster = `?t=${Date.now()}_${Math.random()}`;
+    const evalModule = await import(evalPath + cacheBuster);
+
+    if (typeof evalModule.evaluate !== "function") {
+      throw new Error(`${config.evalFile} must export an 'evaluate' function`);
+    }
+
+    const result = await evalModule.evaluate(strategyFn, resources);
+
+    if (typeof result?.score !== "number") {
+      throw new Error(`evaluate() must return { score: number }`);
+    }
+
+    score = result.score;
+    summary = result.summary;
+    metadata = result.metadata;
+  } catch (err) {
+    // Restore console before printing final output
+    console.log = origLog;
+    console.error = origError;
+    console.warn = origWarn;
+
+    console.error(`\n❌ Evaluation failed: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  } finally {
+    console.log = origLog;
+    console.error = origError;
+    console.warn = origWarn;
+
+    strategyProc.stdin!.end();
+    strategyProc.kill();
+  }
+
+  console.log("─".repeat(60));
+  console.log(`\nScore: ${score.toFixed(6)}`);
+  if (summary) console.log(`Summary: ${summary}`);
+  if (metadata && Object.keys(metadata).length > 0) {
+    console.log(`Metadata: ${JSON.stringify(metadata, null, 2)}`);
+  }
+  console.log("");
+  process.exit(0);
+}
+
+async function handleLs(args: string[]) {
+  const projectDir = resolveProjectDir(args);
+  const tree = await ResearchTree.load(projectDir);
+
+  const nodes = tree.getAllNodes();
+  const completed = nodes
+    .filter((n) => n.status === "completed" && n.score !== null)
+    .sort((a, b) => b.score! - a.score!);
+
+  if (completed.length === 0) {
+    console.log("No completed experiments yet.");
+    return;
+  }
+
+  let currentBranch = "";
+  try {
+    currentBranch = (await gitExec(projectDir, ["rev-parse", "--abbrev-ref", "HEAD"])).trim();
+  } catch {}
+
+  console.log("\n  Score       ID        Source      Description");
+  console.log("  " + "─".repeat(72));
+
+  for (const n of completed) {
+    const isBest = n.id === tree.bestNode?.id;
+    const isCurrent = n.branchName === currentBranch;
+    const marker = isCurrent ? " *" : isBest ? " ★" : "";
+    const score = n.score!.toFixed(6).padStart(10);
+    const src = n.source.padEnd(10);
+    const desc = n.description.length > 40 ? n.description.slice(0, 37) + "..." : n.description;
+    console.log(`  ${score}  ${n.id}  ${src}  ${desc}${marker}`);
+  }
+
+  console.log(`\n  ★ = best score, * = current branch`);
+  console.log(`  Use: minmaxer checkout <id>\n`);
+}
+
+async function handleCheckout(args: string[]) {
+  const id = args[0];
+  if (!id) {
+    console.error("Usage: minmaxer checkout <node-id>");
+    console.error("Run `minmaxer ls` to see available strategies.");
+    process.exit(1);
+  }
+
+  const projectDir = resolveProjectDir(args.slice(1));
+  const tree = await ResearchTree.load(projectDir);
+
+  // Support prefix matching (e.g. "a1b2" matches "a1b2c3d4")
+  const allNodes = tree.getAllNodes();
+  const matches = allNodes.filter((n) => n.id.startsWith(id) && n.status === "completed" && n.score !== null);
+
+  if (matches.length === 0) {
+    // Check if it's a valid node but not completed
+    const anyMatch = allNodes.find((n) => n.id.startsWith(id));
+    if (anyMatch) {
+      console.error(`Node ${anyMatch.id} exists but has status "${anyMatch.status}" — only completed nodes can be checked out.`);
+    } else {
+      console.error(`No node found matching "${id}".`);
+      console.error("Run `minmaxer ls` to see available strategies.");
+    }
+    process.exit(1);
+  }
+
+  if (matches.length > 1) {
+    console.error(`Ambiguous ID "${id}" matches ${matches.length} nodes:`);
+    for (const m of matches) {
+      console.error(`  ${m.id}  ${m.score!.toFixed(6)}  ${m.description}`);
+    }
+    console.error("Use a longer prefix to disambiguate.");
+    process.exit(1);
+  }
+
+  const selected = matches[0];
+
+  let currentBranch = "";
+  try {
+    currentBranch = (await gitExec(projectDir, ["rev-parse", "--abbrev-ref", "HEAD"])).trim();
+  } catch {}
+
+  if (selected.branchName === currentBranch) {
+    console.log(`Already on ${selected.branchName}.`);
+    return;
+  }
+
+  // Check for uncommitted changes
+  try {
+    const status = await gitExec(projectDir, ["status", "--porcelain"]);
+    if (status.trim()) {
+      console.error("❌ You have uncommitted changes. Please commit or stash them first.");
+      process.exit(1);
+    }
+  } catch {}
+
+  try {
+    await gitExec(projectDir, ["checkout", selected.branchName]);
+    console.log(`Checked out [${selected.id}] — branch: ${selected.branchName}`);
+    console.log(`  Score: ${selected.score!.toFixed(6)}`);
+    console.log(`  "${selected.description}"`);
+    console.log(`\nTo return to main: git checkout main`);
+  } catch (err) {
+    console.error(`❌ Failed to checkout: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
 }
 
 function resolveProjectDir(args: string[]): string {

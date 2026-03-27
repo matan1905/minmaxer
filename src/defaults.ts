@@ -34,7 +34,7 @@ export async function defaultBuildPrompt(ctx: IBuildPromptCtx): Promise<IPromptR
 
 function buildTaskPrompt(node: ITreeNode, tree: ResearchTree): string {
   if (node.source === "human") {
-    return `Explore this research idea: "${node.description}"\n\nModify the strategy function to implement this idea and maximize the evaluation score.`;
+    return `Explore this research idea: "${node.description}"\n\nModify the strategy function to implement this idea. Once done, commit your changes and stop. Do NOT run eval or iterate.`;
   }
 
   if (node.source === "crossover") {
@@ -42,18 +42,18 @@ function buildTaskPrompt(node: ITreeNode, tree: ResearchTree): string {
       const p = tree.getNode(id);
       return p ? `[${p.id}]: "${p.description}" (score: ${p.score?.toFixed(6)})` : id;
     });
-    return `This is a crossover experiment. Combine the best aspects of these two approaches:\n${parentDescs.join("\n")}\n\nModify the strategy function to merge both ideas and maximize the evaluation score.`;
+    return `This is a crossover experiment. Combine the best aspects of these two approaches:\n${parentDescs.join("\n")}\n\nModify the strategy function to merge both ideas. Once done, commit your changes and stop. Do NOT run eval or iterate.`;
   }
 
   const parent = node.parentId ? tree.getNode(node.parentId) : null;
   const trajectory = node.parentId ? tree.formatTrajectory(node.parentId) : "";
   const best = tree.bestNode;
 
-  let prompt = "You are an autonomous research agent. Propose and implement a NEW modification to the strategy function to maximize the evaluation score.\n\n";
+  let prompt = "You are an autonomous research agent. Implement the assigned hypothesis as a modification to the strategy function.\n\n";
   if (trajectory) prompt += trajectory + "\n\n";
   if (parent) prompt += `You are building on top of: "${parent.description}" (score: ${parent.score?.toFixed(6)})\n`;
   if (best) prompt += `Current global best: ${best.score?.toFixed(6)} via "${best.description}"\n`;
-  prompt += "\nThink carefully about what to try next. Be creative but grounded. Modify strategy.ts.";
+  prompt += "\nImplement the hypothesis in strategy.ts, commit your changes, and stop. Do NOT run eval or iterate — the framework handles evaluation.";
 
   return prompt;
 }
@@ -68,7 +68,7 @@ async function buildSystemPrompt(
   const agentsContent = await readAgentsFile(projectDir, config);
 
   const resourcesNote = `\n\n## Resources\n\nRead-only resources are at: \`${resolve(config.resourcesDir)}\`\n**DO NOT modify any files in the resources directory.**`;
-  const strategyNote = `\n\n## Your Task\n\nYou must modify ONLY \`${config.strategyFile}\`. Do not modify \`${config.evalFile}\` or any other files.\nThe strategy function is called by eval to produce a score. Your goal is to maximize that score.\n\nCurrent branch trajectory:\n\`\`\`\n${trajectory}\n\`\`\``;
+  const strategyNote = `\n\n## Your Task\n\nYou must modify ONLY \`${config.strategyFile}\`. Do not modify \`${config.evalFile}\` or any other files.\nThe strategy function is called by eval to produce a score. Your goal is to maximize that score.\n\n**Do NOT run the eval yourself or iterate on your solution.** Implement the hypothesis, commit, and stop. The framework evaluates your changes automatically.\n\nCurrent branch trajectory:\n\`\`\`\n${trajectory}\n\`\`\``;
 
   let logNote = "";
   const logPath = resolve(projectDir, EXPERIMENT_LOG);
@@ -97,6 +97,22 @@ async function readAgentsFile(projectDir: string, config: IConfig): Promise<stri
   return readFile(agentsPath, "utf-8");
 }
 
+export interface IIsolatedStrategy {
+  fn: StrategyFn;
+  cleanup: () => void;
+}
+
+export async function createIsolatedStrategyFn(
+  strategyPath: string,
+  resourcesDir: string
+): Promise<IIsolatedStrategy> {
+  const handle = await spawnStrategyProcess(strategyPath, resourcesDir);
+  return {
+    fn: async (_resources: IResources, input?: any) => callStrategy(handle, input),
+    cleanup: () => killStrategyProcess(handle),
+  };
+}
+
 export async function defaultRunEval(ctx: IRunEvalCtx): Promise<IEvalResult> {
   const { strategyDir, projectDir, config, evalContext } = ctx;
   const evalPath = resolve(projectDir, config.evalFile);
@@ -114,17 +130,16 @@ export async function defaultRunEval(ctx: IRunEvalCtx): Promise<IEvalResult> {
     throw new Error(`eval.ts must export an 'evaluate' function`);
   }
 
-  const handle = await spawnStrategyProcess(strategyPath, resourcesDir);
+  const isolated = await createIsolatedStrategyFn(strategyPath, resourcesDir);
   try {
-    const isolatedStrategy = async () => callStrategy(handle);
-    const result = await evalModule.evaluate(isolatedStrategy, resources, evalContext);
+    const result = await evalModule.evaluate(isolated.fn, resources, evalContext);
 
     if (typeof result?.score !== "number") {
       throw new Error(`evaluate() must return { score: number }`);
     }
     return result;
   } finally {
-    killStrategyProcess(handle);
+    isolated.cleanup();
   }
 }
 
@@ -218,7 +233,7 @@ function spawnStrategyProcess(strategyPath: string, resourcesDir: string): Promi
   });
 }
 
-function callStrategy(handle: StrategyProcessHandle): Promise<unknown> {
+function callStrategy(handle: StrategyProcessHandle, input?: any): Promise<unknown> {
   return new Promise((resolve, reject) => {
     if (handle.dead) {
       return reject(new Error(`Strategy process is dead: ${handle.deathReason}`));
@@ -235,8 +250,8 @@ function callStrategy(handle: StrategyProcessHandle): Promise<unknown> {
       return new Promise((res) => handle.waiters.push(res));
     };
 
-    // Send a request (the content doesn't matter; just a trigger)
-    handle.proc.stdin!.write("{}\n");
+    // Send request with optional input payload
+    handle.proc.stdin!.write(JSON.stringify({ input }) + "\n");
 
     readLine().then((line) => {
       clearTimeout(timeout);

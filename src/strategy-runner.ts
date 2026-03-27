@@ -10,7 +10,7 @@ if (!strategyPath || !resourcesDir) {
 
 const resources = createResources(resourcesDir);
 
-let strategyFn: (resources: any) => Promise<unknown>;
+let strategyFn: (resources: any, input: any) => Promise<unknown>;
 
 try {
   const cacheBuster = `?t=${Date.now()}_${Math.random()}`;
@@ -32,7 +32,8 @@ const rl = createInterface({ input: process.stdin });
 
 for await (const line of rl) {
   try {
-    const result = await strategyFn(resources);
+    const request = JSON.parse(line);
+    const result = await strategyFn(resources, request.input);
     process.stdout.write(JSON.stringify({ ok: true, result }) + "\n");
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
